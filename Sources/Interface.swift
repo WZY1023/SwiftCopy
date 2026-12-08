@@ -30,12 +30,15 @@ private final class ProgressMailbox {
 
 final class TransferStatus: ObservableObject {
     struct Snapshot {
-        let phase: String
+        var phase: String
         var event: CopyProgress?
         var elapsed: TimeInterval = 0
-        var averageBytesPerSecond: Int64? {
-            guard let event, elapsed >= 0.25 else { return nil }
-            return Int64(Double(event.bytes) / elapsed)
+        var liveBytesPerSecond: Double?
+        var speedHistory: [TransferSpeedSample] = []
+
+        var averageBytesPerSecond: Double? {
+            guard let event, elapsed > 0 else { return nil }
+            return Double(event.bytes) / elapsed
         }
     }
 
@@ -58,6 +61,7 @@ final class WindowController: ObservableObject {
 
     let status = TransferStatus()
     private(set) var previewLines: [PreviewLine] = []
+    private var speedMeter = TransferSpeedMeter()
     private var progressTimer: Timer?
     private var control: CopyControl?
     private let queue = DispatchQueue(label: "SwiftCopy.Transfer", qos: .userInitiated)
@@ -143,6 +147,7 @@ final class WindowController: ObservableObject {
     private func begin(_ title: String) -> CopyControl {
         let token = CopyControl()
         control = token
+        speedMeter = TransferSpeedMeter()
         active = true
         stopping = false
         status.snapshot = .init(phase: title)
@@ -156,18 +161,21 @@ final class WindowController: ObservableObject {
         stopping = false
         control = nil
         if let issue {
-            let visible = status.snapshot
+            var visible = status.snapshot
             let cancelled = issue is CancellationError
-            status.snapshot = .init(phase: cancelled ? "已取消" : "已停止",
-                                    event: visible.event, elapsed: visible.elapsed)
+            visible.phase = cancelled ? "已取消" : "已停止"
+            visible.liveBytesPerSecond = nil
+            status.snapshot = visible
             if !cancelled { error = issue.localizedDescription }
         }
     }
 
     func cancel() {
         stopping = true
-        let visible = status.snapshot
-        status.snapshot = .init(phase: "正在取消…", event: visible.event, elapsed: visible.elapsed)
+        var visible = status.snapshot
+        visible.phase = "正在取消…"
+        visible.liveBytesPerSecond = nil
+        status.snapshot = visible
         control?.cancel()
     }
 
@@ -197,6 +205,13 @@ final class WindowController: ObservableObject {
         }
     }
 
+    private func recordProgress(_ event: CopyProgress?, elapsed: TimeInterval, finished: Bool = false) {
+        let speed = speedMeter.record(bytes: event?.bytes ?? 0, at: elapsed)
+        guard let event else { return }
+        status.snapshot = .init(phase: event.phase, event: event, elapsed: elapsed,
+                                liveBytesPerSecond: finished ? nil : speed, speedHistory: speedMeter.history)
+    }
+
     func run() {
         guard let plan, let destination, ready, effectCount > 0 else { return }
         let sources = sources
@@ -209,9 +224,8 @@ final class WindowController: ObservableObject {
         let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
             guard let self, !self.stopping else { return }
             let event = mailbox.take() ?? self.status.snapshot.event
-            guard let event else { return }
             let elapsed = Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1e9
-            self.status.snapshot = .init(phase: event.phase, event: event, elapsed: elapsed)
+            self.recordProgress(event, elapsed: elapsed)
         }
         timer.tolerance = 0.04
         RunLoop.main.add(timer, forMode: .common)
@@ -227,11 +241,14 @@ final class WindowController: ObservableObject {
                     let completed = CopyProgress(phase: "已完成", path: "", bytes: plan.byteCount,
                                                  completed: plan.targetCount,
                                                  verifiedBytes: plan.verify ? plan.byteCount : 0)
-                    self.status.snapshot = .init(phase: completed.phase, event: completed, elapsed: duration)
+                    self.recordProgress(completed, elapsed: duration, finished: true)
                     self.end(nil)
                 }
             } catch {
+                let duration = Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1e9
                 DispatchQueue.main.async {
+                    let event = mailbox.take() ?? self.status.snapshot.event
+                    self.recordProgress(event, elapsed: duration, finished: true)
                     self.previewLines = []
                     self.plan = nil
                     self.end(error)
@@ -531,10 +548,18 @@ private struct CopyStatusView: View {
                     }
                     Text(snapshot.phase).font(.system(size: 13, weight: .semibold))
                     Spacer()
-                    if let rate = snapshot.averageBytesPerSecond {
-                        Text("平均 \(formatBytes(rate))/s · \(Int(snapshot.elapsed)) 秒")
-                            .font(.system(size: 11, design: .monospaced)).monospacedDigit().foregroundStyle(muted)
-                            .help("已处理的逻辑字节数除以本次执行耗时，包含复查和启用的校验。")
+                    if let average = snapshot.averageBytesPerSecond {
+                        HStack(spacing: 12) {
+                            Text("实时 \(formatRate(snapshot.liveBytesPerSecond))")
+                                .foregroundStyle(snapshot.liveBytesPerSecond == nil ? muted : mint)
+                                .help("最近 1 秒内处理的逻辑字节速率。")
+                            Text("平均 \(formatRate(average))")
+                                .help("本次任务的逻辑字节数除以执行耗时，包含复查和启用的校验。")
+                            Text(snapshot.elapsed < 1
+                                 ? "\(snapshot.elapsed.formatted(.number.precision(.fractionLength(2)))) 秒"
+                                 : "\(Int(snapshot.elapsed)) 秒")
+                        }
+                        .font(.system(size: 11, design: .monospaced)).monospacedDigit().foregroundStyle(muted)
                     }
                 }
                 GeometryReader { geometry in
@@ -559,6 +584,9 @@ private struct CopyStatusView: View {
                         Text(formatBytes(plan.byteCount))
                     }.font(.system(size: 11, weight: .medium, design: .monospaced)).foregroundStyle(muted)
                 }
+                if snapshot.speedHistory.count > 1 {
+                    TransferSpeedChart(samples: snapshot.speedHistory)
+                }
                 if let path = snapshot.event?.path, !path.isEmpty {
                     Text(path).font(.system(size: 10, design: .monospaced)).foregroundStyle(muted)
                         .lineLimit(1).truncationMode(.middle).help(path)
@@ -569,6 +597,61 @@ private struct CopyStatusView: View {
             }
         }
     }
+}
+
+private struct TransferSpeedChart: View {
+    let samples: [TransferSpeedSample]
+
+    private var latest: TimeInterval { samples.last?.elapsed ?? 0 }
+    private var span: TimeInterval { min(TransferSpeedMeter.historyWindow, max(1, latest.rounded(.up))) }
+    private var peak: Double { samples.map(\.bytesPerSecond).max() ?? 0 }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("实时速度 · 最近 \(Int(span)) 秒")
+                Spacer()
+                Text("峰值 \(formatRate(peak))").monospacedDigit()
+            }
+            .font(.system(size: 10, weight: .medium)).foregroundStyle(muted)
+
+            Canvas { context, size in
+                let left = max(0, latest - span)
+                let right = left + span
+                let scale = max(1, peak)
+                let baseline = size.height - 1
+                let points = samples.map { sample in
+                    CGPoint(x: (sample.elapsed - left) / (right - left) * size.width,
+                            y: baseline - sample.bytesPerSecond / scale * (baseline - 2))
+                }
+                guard let first = points.first, let last = points.last else { return }
+                var grid = Path()
+                for y in [CGFloat(1), baseline / 2, baseline] {
+                    grid.move(to: CGPoint(x: 0, y: y))
+                    grid.addLine(to: CGPoint(x: size.width, y: y))
+                }
+                context.stroke(grid, with: .color(line), lineWidth: 1)
+
+                var trace = Path()
+                trace.addLines(points)
+                var fill = trace
+                fill.addLine(to: CGPoint(x: last.x, y: baseline))
+                fill.addLine(to: CGPoint(x: first.x, y: baseline))
+                fill.closeSubpath()
+                context.fill(fill, with: .color(mint.opacity(0.13)))
+                context.stroke(trace, with: .color(mint), style: StrokeStyle(lineWidth: 1.5, lineJoin: .round))
+            }
+            .frame(height: 42)
+            .clipped()
+            .accessibilityHidden(true)
+        }
+        .help("每个点表示最近 1 秒的逻辑传输速率。同卷 APFS 克隆按逻辑字节计入。")
+    }
+}
+
+private func formatRate(_ bytesPerSecond: Double?) -> String {
+    guard let bytesPerSecond, let wholeBytes = Int64(exactly: bytesPerSecond.rounded(.down)) else { return "—" }
+    return wholeBytes == 0 ? "0 B/s" : "\(formatBytes(wholeBytes))/s"
 }
 
 private struct TransferSheet: View {
