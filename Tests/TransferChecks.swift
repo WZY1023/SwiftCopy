@@ -50,6 +50,15 @@ struct TransferChecks {
         try require(choose("disk4s3", "disk9s2") == .parallel, "Separate HDDs were not pipelined")
         try require(choose("unmapped1", "unmapped2") == .native, "Unknown topology did not fall back")
 
+        func verificationMode(_ source: String, _ target: String) -> VerificationMode {
+            VerificationMode.automatic.resolve(source: lookup.profile(forDevice: source),
+                                                destination: lookup.profile(forDevice: target))
+        }
+        try require(verificationMode("disk4s2", "disk4s3") == .batched, "Shared HDD did not batch verification")
+        try require(verificationMode("disk6s1", "disk7s1") == .perFile, "SSD verification was batched automatically")
+        try require(verificationMode("disk4s3", "disk9s2") == .perFile, "Independent HDD verification was batched automatically")
+        try require(verificationMode("unmapped1", "unmapped2") == .perFile, "Unknown verification policy did not fall back")
+
         for mode in [TransferMode.batched, .parallel] {
             let token = CopyControl()
             let engine = CopyEngine(control: token)
@@ -122,5 +131,109 @@ struct TransferChecks {
         let outputStamp = try FileStamp.read(destination.appendingPathComponent("sparse"))
         try require(outputStamp?.needsNativeDataCopy == true, "Sparse destination was fully allocated")
         print("PASS sparse and disk topology")
+        try verifyBatches(in: root)
+
     }
+
+    private static func verifyBatches(in root: URL) throws {
+        let fm = FileManager.default
+        let input = root.appendingPathComponent("batch-input")
+        let output = root.appendingPathComponent("batch-output")
+        try fm.createDirectory(at: input, withIntermediateDirectories: false)
+        try fm.createDirectory(at: output, withIntermediateDirectories: false)
+
+        func require(_ condition: Bool, _ message: String) throws {
+            if !condition { throw CopyIssue(message) }
+        }
+        let settings = TransferSettings(mode: .native, clone: false, verification: .batched)
+        let count = VerificationMode.maximumBatchFiles
+        let files = try (0...count).map { index -> URL in
+            let name = String(format: "item-%03d", index)
+            let source = input.appendingPathComponent(name)
+            try Data("new-\(index)".utf8).write(to: source)
+            try Data("old".utf8).write(to: output.appendingPathComponent(name))
+            return source
+        }
+
+        let engine = CopyEngine(control: CopyControl())
+        let batch = try engine.plan(sources: files, destination: output, mode: .overwrite, verify: true)
+        var events: [CopyProgress] = []
+        try engine.execute(batch, transfer: settings, report: { events.append($0) })
+        let reads = events.filter { $0.phase.contains("校验 SHA-256 ·") }
+        try require(reads.count == 2 * (count + 1), "Unexpected number of verification phases")
+        try require(reads.prefix(count).allSatisfy { $0.phase.hasSuffix("源文件") },
+                    "Sources were not read together")
+        try require(reads.dropFirst(count).prefix(count).allSatisfy { $0.phase.hasSuffix("目标文件") },
+                    "Targets were not read together")
+        try require(reads[2 * count].completed == count && reads.last?.completed == count,
+                    "The batch size limit or final partial batch failed")
+        try require(events.last?.completed == count + 1, "Batch did not publish every file")
+        try require(events.first(where: { $0.phase.hasSuffix("目标文件") })?.verifiedBytes == 0
+                    && events.last?.verifiedBytes == batch.byteCount
+                    && zip(events, events.dropFirst()).allSatisfy { $0.verifiedBytes <= $1.verifiedBytes },
+                    "Verification progress did not follow published bytes")
+        for (index, source) in files.enumerated() {
+            let result = try String(contentsOf: output.appendingPathComponent(source.lastPathComponent), encoding: .utf8)
+            try require(result == "new-\(index)", "Batch published incorrect contents")
+        }
+
+        for cancel in [false, true] {
+            let token = CopyControl()
+            let engine = CopyEngine(control: token)
+            let pair = Array(files.prefix(2))
+            let originals = pair.map { output.appendingPathComponent($0.lastPathComponent) }
+            for original in originals { try Data("preserve".utf8).write(to: original) }
+            let plan = try engine.plan(sources: pair, destination: output, mode: .move, verify: true)
+            var injected = false
+            var moved = false
+            do {
+                try engine.execute(plan, transfer: settings, report: { event in
+                    guard event.phase.hasSuffix("目标文件"), event.path == originals[1].path, !injected else { return }
+                    if cancel {
+                        injected = true
+                        token.cancel()
+                    } else {
+                        let staged = try? fm.contentsOfDirectory(at: output, includingPropertiesForKeys: nil)
+                            .filter { $0.lastPathComponent.hasPrefix(".swiftcopy-") }
+                            .map { $0.appendingPathComponent("payload") }
+                        guard let corrupt = staged?.first(where: { (try? Data(contentsOf: $0)) == Data("new-1".utf8) }),
+                              (try? Data("broken".utf8).write(to: corrupt)) != nil else { return }
+                        injected = true
+                    }
+                }, trash: { _ in moved = true })
+                throw CheckFailure.unexpectedSuccess
+            } catch is CancellationError {
+                try require(cancel, "Wrong outcome for corruption")
+            } catch is CopyIssue {
+                try require(!cancel, "Wrong outcome for cancellation")
+            }
+            try require(injected && !moved, "Failure injection did not protect the move sources")
+            for original in originals {
+                let result = try String(contentsOf: original, encoding: .utf8)
+                try require(result == "preserve", "An unverified batch replaced a target")
+            }
+            let names = try fm.contentsOfDirectory(atPath: output.path)
+            try require(!names.contains { $0.hasPrefix(".swiftcopy-") }, "Staging directories were left behind")
+        }
+        let limit = VerificationMode.maximumBatchBytes
+        let largeSizes = [limit / 2 + 1, limit / 2 + 1, limit + 1]
+        let sparseSources = try largeSizes.enumerated().map { index, size -> URL in
+            let file = input.appendingPathComponent("sparse-\(index)")
+            try Data([UInt8(index)]).write(to: file)
+            let writer = try FileHandle(forWritingTo: file)
+            defer { try? writer.close() }
+            try writer.truncate(atOffset: UInt64(size))
+            return file
+        }
+        let largePlan = try engine.plan(sources: sparseSources, destination: output, mode: .overwrite, verify: true)
+        var batchStarts: [Int64] = []
+        try engine.execute(largePlan, transfer: settings, report: { event in
+            if event.phase.hasSuffix("源文件") { batchStarts.append(event.bytes) }
+        })
+        var sum: Int64 = 0
+        let expectedStarts = largeSizes.map { size in sum += size; return sum }
+        try require(batchStarts == expectedStarts, "The byte limit or individual oversized file was handled incorrectly")
+        print("PASS batched verification ordering, file and byte limits, oversized file, partial batch, cancellation, corruption and move safety")
+    }
+
 }

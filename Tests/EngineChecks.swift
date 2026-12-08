@@ -121,6 +121,18 @@ struct EngineChecks {
         try expectFailure("Nested target allowed") {
             _ = try engine.plan(sources: [directory], destination: inside, mode: .mirror, verify: false)
         }
+        try expectFailure("Nested sources allowed") {
+            _ = try engine.plan(sources: [directory, inside], destination: target, mode: .difference, verify: false)
+        }
+        let matchingName = try folder("safety", in: target)
+        let contained = try folder("contained", in: matchingName)
+        try expectFailure("A planned target contained a different source") {
+            _ = try engine.plan(sources: [directory, contained], destination: target, mode: .difference, verify: false)
+        }
+        try fm.removeItem(at: matchingName)
+        let prefix = try folder("safety-sibling", in: root)
+        let distinct = try engine.plan(sources: [directory, prefix], destination: target, mode: .difference, verify: false)
+        try check(distinct.folderCount == 3, "A shared pathname prefix was mistaken for an ancestor")
         let outsideDestination = try folder("outside", in: root)
         try fm.createSymbolicLink(atPath: child(target, "safety").path, withDestinationPath: outsideDestination.path)
         try expectFailure("Destination symlink followed") {

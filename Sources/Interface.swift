@@ -9,6 +9,39 @@ private let mint = Color(red: 0.50, green: 0.91, blue: 0.76)
 private let muted = Color(red: 0.64, green: 0.72, blue: 0.76)
 private let line = Color.white.opacity(0.10)
 
+private final class ProgressMailbox {
+    private let lock = NSLock()
+    private var latest: CopyProgress?
+
+    func record(_ event: CopyProgress) {
+        lock.lock()
+        latest = event
+        lock.unlock()
+    }
+
+    func take() -> CopyProgress? {
+        lock.lock()
+        defer { lock.unlock() }
+        let event = latest
+        latest = nil
+        return event
+    }
+}
+
+final class TransferStatus: ObservableObject {
+    struct Snapshot {
+        let phase: String
+        var event: CopyProgress?
+        var elapsed: TimeInterval = 0
+        var averageBytesPerSecond: Int64? {
+            guard let event, elapsed >= 0.25 else { return nil }
+            return Int64(Double(event.bytes) / elapsed)
+        }
+    }
+
+    @Published var snapshot = Snapshot(phase: "准备就绪")
+}
+
 final class WindowController: ObservableObject {
     @Published var sources: [URL] = [] { didSet { reset() } }
     @Published var destination: URL? { didSet { reset() } }
@@ -17,17 +50,19 @@ final class WindowController: ObservableObject {
     @Published var transfer = TransferSettings()
     @Published var showTransfer = false
     @Published private(set) var plan: CopyPlan?
-    @Published private(set) var phase = "准备就绪"
     @Published private(set) var active = false
     @Published private(set) var stopping = false
-    @Published private(set) var progress: CopyProgress?
-    @Published private(set) var seconds: TimeInterval = 0
     @Published var error: String?
     @Published var showList = false
     @Published var confirmTrash = false
 
+    let status = TransferStatus()
+    private(set) var previewLines: [PreviewLine] = []
+    private var progressTimer: Timer?
     private var control: CopyControl?
     private let queue = DispatchQueue(label: "SwiftCopy.Transfer", qos: .userInitiated)
+
+    deinit { progressTimer?.invalidate() }
 
     var ready: Bool { !sources.isEmpty && destination != nil && !active }
     var effectCount: Int {
@@ -37,9 +72,8 @@ final class WindowController: ObservableObject {
 
     private func reset() {
         plan = nil
-        progress = nil
-        phase = "准备就绪"
-        seconds = 0
+        previewLines = []
+        status.snapshot = .init(phase: "准备就绪")
     }
 
     func addSources(_ urls: [URL]) {
@@ -76,21 +110,22 @@ final class WindowController: ObservableObject {
     func drop(_ providers: [NSItemProvider], asDestination: Bool) -> Bool {
         guard !active, !providers.isEmpty else { return false }
         let group = DispatchGroup()
+        let receiver = DispatchQueue(label: "SwiftCopy.Drop")
         var received: [Int: URL] = [:]
         for (index, provider) in providers.enumerated() {
             group.enter()
             _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, _ in
-                DispatchQueue.main.async {
+                receiver.sync {
                     if let data, let url = URL(dataRepresentation: data, relativeTo: nil), url.isFileURL {
                         received[index] = url
                     }
-                    group.leave()
                 }
+                group.leave()
             }
         }
         group.notify(queue: .main) {
             guard !self.active else { return }
-            let urls = received.keys.sorted().compactMap { received[$0] }
+            let urls = receiver.sync { received.keys.sorted().compactMap { received[$0] } }
             if asDestination {
                 guard urls.count == 1, let first = urls.first,
                       (try? first.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
@@ -110,29 +145,29 @@ final class WindowController: ObservableObject {
         control = token
         active = true
         stopping = false
-        progress = nil
-        seconds = 0
-        phase = title
+        status.snapshot = .init(phase: title)
         return token
     }
 
     private func end(_ issue: Error?) {
+        progressTimer?.invalidate()
+        progressTimer = nil
         active = false
         stopping = false
         control = nil
         if let issue {
-            if issue is CancellationError {
-                phase = "已取消"
-            } else {
-                phase = "已停止"
-                error = issue.localizedDescription
-            }
+            let visible = status.snapshot
+            let cancelled = issue is CancellationError
+            status.snapshot = .init(phase: cancelled ? "已取消" : "已停止",
+                                    event: visible.event, elapsed: visible.elapsed)
+            if !cancelled { error = issue.localizedDescription }
         }
     }
 
     func cancel() {
         stopping = true
-        phase = "正在取消…"
+        let visible = status.snapshot
+        status.snapshot = .init(phase: "正在取消…", event: visible.event, elapsed: visible.elapsed)
         control?.cancel()
     }
 
@@ -142,15 +177,18 @@ final class WindowController: ObservableObject {
         let mode = mode
         let verify = verify
         plan = nil
+        previewLines = []
         let token = begin("正在扫描…")
         queue.async {
             do {
                 let scanned = try CopyEngine(control: token)
                     .plan(sources: sources, destination: destination, mode: mode, verify: verify)
+                let lines = PreviewLine.make(for: scanned)
                 try token.check()
                 DispatchQueue.main.async {
+                    self.previewLines = lines
                     self.plan = scanned
-                    self.phase = self.effectCount == 0 ? "没有需要处理的项目" : "预览已就绪"
+                    self.status.snapshot = .init(phase: self.effectCount == 0 ? "没有需要处理的项目" : "预览已就绪")
                     self.end(nil)
                 }
             } catch {
@@ -166,35 +204,35 @@ final class WindowController: ObservableObject {
         let verify = verify
         let transfer = transfer
         let token = begin("正在复查预览…")
-        let started = DispatchTime.now().uptimeNanoseconds
+        let started = DispatchTime.now()
+        let mailbox = ProgressMailbox()
+        let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
+            guard let self, !self.stopping else { return }
+            let event = mailbox.take() ?? self.status.snapshot.event
+            guard let event else { return }
+            let elapsed = Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1e9
+            self.status.snapshot = .init(phase: event.phase, event: event, elapsed: elapsed)
+        }
+        timer.tolerance = 0.04
+        RunLoop.main.add(timer, forMode: .common)
+        progressTimer = timer
         queue.async {
             do {
                 let engine = CopyEngine(control: token)
                 let current = try engine.plan(sources: sources, destination: destination, mode: mode, verify: verify)
                 guard current == plan else { throw CopyIssue("源或目标已变化，请重新扫描并检查预览。") }
-                var lastUpdate: UInt64 = 0
-                var lastPhase = ""
-                try engine.execute(plan, transfer: transfer) { event in
-                    let now = DispatchTime.now().uptimeNanoseconds
-                    guard event.phase != lastPhase || now - lastUpdate >= 100_000_000 else { return }
-                    lastUpdate = now
-                    lastPhase = event.phase
-                    DispatchQueue.main.async {
-                        self.progress = event
-                        self.seconds = Double(now - started) / 1e9
-                        if !self.stopping { self.phase = event.phase }
-                    }
-                }
-                let duration = Double(DispatchTime.now().uptimeNanoseconds - started) / 1e9
+                try engine.execute(plan, transfer: transfer, report: mailbox.record)
+                let duration = Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1e9
                 DispatchQueue.main.async {
-                    self.seconds = duration
-                    self.progress = CopyProgress(phase: "已完成", path: "", bytes: plan.byteCount,
-                                                 completed: plan.targetCount)
-                    self.phase = "已完成"
+                    let completed = CopyProgress(phase: "已完成", path: "", bytes: plan.byteCount,
+                                                 completed: plan.targetCount,
+                                                 verifiedBytes: plan.verify ? plan.byteCount : 0)
+                    self.status.snapshot = .init(phase: completed.phase, event: completed, elapsed: duration)
                     self.end(nil)
                 }
             } catch {
                 DispatchQueue.main.async {
+                    self.previewLines = []
                     self.plan = nil
                     self.end(error)
                 }
@@ -253,7 +291,7 @@ struct CopyWindow: View {
                 destinationPanel
             }
             options
-            status
+            CopyStatusView(status: model.status, plan: model.plan, active: model.active)
             Spacer(minLength: 0)
             footer
         }
@@ -267,7 +305,7 @@ struct CopyWindow: View {
             TransferSheet(settings: $model.transfer)
         }
         .sheet(isPresented: $model.showList) {
-            if let plan = model.plan { PlanSheet(plan: plan) }
+            if let plan = model.plan { PlanSheet(destination: plan.destination, lines: model.previewLines) }
         }
         .alert("操作已停止", isPresented: Binding(get: { model.error != nil },
                                                 set: { if !$0 { model.error = nil } })) {
@@ -347,8 +385,8 @@ struct CopyWindow: View {
                         .buttonStyle(.plain).foregroundStyle(muted).disabled(model.active)
                     } else {
                         ScrollView {
-                            VStack(spacing: 7) {
-                                ForEach(model.sources, id: \.path) { url in
+                            LazyVStack(spacing: 7) {
+                                ForEach(model.sources, id: \.self) { url in
                                     HStack {
                                         Text(url.lastPathComponent).font(.system(size: 12, weight: .medium))
                                             .lineLimit(1).truncationMode(.middle).help(url.path)
@@ -434,64 +472,6 @@ struct CopyWindow: View {
         }
     }
 
-    private var fraction: Double {
-        guard let plan = model.plan, let progress = model.progress else { return 0 }
-        if model.phase == "已完成" { return 1 }
-        if plan.byteCount > 0 { return min(1, Double(progress.bytes) / Double(plan.byteCount)) }
-        if plan.targetCount > 0 { return Double(progress.completed) / Double(plan.targetCount) }
-        return 0
-    }
-
-    private var status: some View {
-        Panel {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    if model.active {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Image(systemName: model.phase == "已完成" ? "checkmark.circle.fill" : "circle.dotted")
-                            .foregroundStyle(mint)
-                    }
-                    Text(model.phase).font(.system(size: 13, weight: .semibold))
-                    Spacer()
-                    if let progress = model.progress, model.seconds >= 0.25 {
-                        Text("\(formatBytes(Int64(Double(progress.bytes) / model.seconds)))/s · \(Int(model.seconds)) 秒")
-                            .font(.system(size: 11, design: .monospaced)).foregroundStyle(muted)
-                    }
-                }
-                GeometryReader { geometry in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(Color.white.opacity(0.085))
-                        Capsule().fill(mint).frame(width: geometry.size.width * fraction)
-                    }
-                }
-                .frame(height: 5)
-                .accessibilityLabel("复制进度")
-                .accessibilityValue("\(Int(fraction * 100))%")
-                if let plan = model.plan {
-                    let done = model.progress?.completed ?? 0
-                    HStack(spacing: 14) {
-                        Text("文件 \(done)/\(plan.targetCount)")
-                        Text("新建目录 \(plan.folderCount)")
-                        Text("跳过 \(plan.skipCount)")
-                        if !plan.removals.isEmpty || !plan.moveSources.isEmpty {
-                            Text("移到废纸篓 \(plan.removals.count + plan.moveSources.count)")
-                        }
-                        Spacer()
-                        Text(formatBytes(plan.byteCount))
-                    }.font(.system(size: 11, weight: .medium, design: .monospaced)).foregroundStyle(muted)
-                }
-                if let path = model.progress?.path, !path.isEmpty {
-                    Text(path).font(.system(size: 10, design: .monospaced)).foregroundStyle(muted)
-                        .lineLimit(1).truncationMode(.middle).help(path)
-                } else if model.plan == nil {
-                    Text("添加源项目和目标文件夹后，可扫描并预览。")
-                        .font(.system(size: 11)).foregroundStyle(muted)
-                }
-            }
-        }
-    }
-
     private var footer: some View {
         HStack(spacing: 9) {
             if model.plan != nil {
@@ -505,12 +485,86 @@ struct CopyWindow: View {
             } else {
                 Button("扫描并预览") { model.scan() }
                     .buttonStyle(CompactButton(primary: model.plan == nil)).disabled(!model.ready)
-                if model.plan != nil && model.phase != "已完成" {
+                if model.plan != nil && model.status.snapshot.phase != "已完成" {
                     Button(model.mode == .mirror ? "开始同步" : model.mode == .move ? "开始移动" : "开始复制") {
                         if model.mode.usesTrash { model.confirmTrash = true } else { model.run() }
                     }
                     .buttonStyle(CompactButton(primary: true))
                     .disabled(!model.ready || model.effectCount == 0)
+                }
+            }
+        }
+    }
+}
+
+private struct CopyStatusView: View {
+    @ObservedObject var status: TransferStatus
+    let plan: CopyPlan?
+    let active: Bool
+
+    private var snapshot: TransferStatus.Snapshot { status.snapshot }
+
+    private var fraction: Double {
+        guard let plan = plan, let progress = snapshot.event else { return 0 }
+        if snapshot.phase == "已完成" { return 1 }
+        if plan.byteCount > 0 {
+            let copied = Double(progress.bytes) / Double(plan.byteCount)
+            if plan.verify {
+                let verified = Double(progress.verifiedBytes) / Double(plan.byteCount)
+                return min(1, (copied + verified) / 2)
+            }
+            return min(1, copied)
+        }
+        if plan.targetCount > 0 { return Double(progress.completed) / Double(plan.targetCount) }
+        return 0
+    }
+
+    var body: some View {
+        Panel {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    if active {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: snapshot.phase == "已完成" ? "checkmark.circle.fill" : "circle.dotted")
+                            .foregroundStyle(mint)
+                    }
+                    Text(snapshot.phase).font(.system(size: 13, weight: .semibold))
+                    Spacer()
+                    if let rate = snapshot.averageBytesPerSecond {
+                        Text("平均 \(formatBytes(rate))/s · \(Int(snapshot.elapsed)) 秒")
+                            .font(.system(size: 11, design: .monospaced)).monospacedDigit().foregroundStyle(muted)
+                            .help("已处理的逻辑字节数除以本次执行耗时，包含复查和启用的校验。")
+                    }
+                }
+                GeometryReader { geometry in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.white.opacity(0.085))
+                        Capsule().fill(mint).frame(width: geometry.size.width * fraction)
+                    }
+                }
+                .frame(height: 5)
+                .accessibilityLabel(plan?.verify == true ? "复制和校验进度" : "复制进度")
+                .accessibilityValue("\(Int(fraction * 100))%")
+                if let plan = plan {
+                    let done = snapshot.event?.completed ?? 0
+                    HStack(spacing: 14) {
+                        Text("文件 \(done)/\(plan.targetCount)")
+                        Text("新建目录 \(plan.folderCount)")
+                        Text("跳过 \(plan.skipCount)")
+                        if !plan.removals.isEmpty || !plan.moveSources.isEmpty {
+                            Text("移到废纸篓 \(plan.removals.count + plan.moveSources.count)")
+                        }
+                        Spacer()
+                        Text(formatBytes(plan.byteCount))
+                    }.font(.system(size: 11, weight: .medium, design: .monospaced)).foregroundStyle(muted)
+                }
+                if let path = snapshot.event?.path, !path.isEmpty {
+                    Text(path).font(.system(size: 10, design: .monospaced)).foregroundStyle(muted)
+                        .lineLimit(1).truncationMode(.middle).help(path)
+                } else if plan == nil {
+                    Text("添加源项目和目标文件夹后，可扫描并预览。")
+                        .font(.system(size: 11)).foregroundStyle(muted)
                 }
             }
         }
@@ -555,6 +609,18 @@ private struct TransferSheet: View {
                     Toggle("优先使用同卷 APFS 克隆", isOn: $settings.clone)
                     Text("克隆成功时无需搬运数据。小文件和稀疏文件使用系统复制。")
                         .font(.system(size: 11)).foregroundStyle(muted)
+                    Divider()
+                    VStack(alignment: .leading, spacing: 8) {
+                        Picker("校验调度", selection: $settings.verification) {
+                            ForEach(VerificationMode.allCases) { mode in Text(mode.title).tag(mode) }
+                        }
+                        Text("启用复制后校验时生效。自动模式识别到同一机械盘时分批校验。")
+                            .font(.system(size: 11)).foregroundStyle(muted)
+                        if settings.verification == .batched {
+                            Text("每批最多 64 个文件或 256 MiB。超过上限的单个文件单独校验。")
+                                .font(.system(size: 11)).foregroundStyle(muted)
+                        }
+                    }
                 }
             }
         }
@@ -566,29 +632,29 @@ private func formatBytes(_ bytes: Int64) -> String {
     ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
 }
 
-private struct PreviewLine: Identifiable {
+struct PreviewLine: Identifiable {
     let id: Int
     let action: CopyAction
-    let path: String
+    let url: URL
+
+    static func make(for plan: CopyPlan) -> [Self] {
+        var lines: [Self] = []
+        func append(_ action: CopyAction, _ url: URL) {
+            lines.append(Self(id: lines.count, action: action, url: url))
+        }
+        for removal in plan.removals { append(.trash, removal.url) }
+        for source in plan.moveSources { append(.trash, source) }
+        for entry in plan.entries where entry.action != .folder || entry.existing == nil {
+            append(entry.action, entry.target)
+        }
+        return lines
+    }
 }
 
 private struct PlanSheet: View {
-    let plan: CopyPlan
+    let destination: URL
+    let lines: [PreviewLine]
     @Environment(\.dismiss) private var dismiss
-
-    private var lines: [PreviewLine] {
-        var result: [PreviewLine] = []
-        for removal in plan.removals {
-            result.append(PreviewLine(id: result.count, action: .trash, path: removal.url.path))
-        }
-        for source in plan.moveSources {
-            result.append(PreviewLine(id: result.count, action: .trash, path: source.path))
-        }
-        for entry in plan.entries where entry.action != .folder || entry.existing == nil {
-            result.append(PreviewLine(id: result.count, action: entry.action, path: entry.target.path))
-        }
-        return result
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
@@ -597,15 +663,16 @@ private struct PlanSheet: View {
                 Spacer()
                 Button("完成") { dismiss() }.buttonStyle(CompactButton(primary: true))
             }
-            Text(plan.destination.path).font(.system(size: 11, design: .monospaced))
+            Text(destination.path).font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(muted).lineLimit(2).textSelection(.enabled)
             List(lines) { item in
+                let path = item.url.path
                 HStack(spacing: 14) {
                     Text(item.action.rawValue).font(.system(size: 11, weight: .medium))
                         .foregroundStyle(item.action == .trash ? .orange : muted)
                         .frame(width: 82, alignment: .leading)
-                    Text(item.path).lineLimit(1).truncationMode(.middle)
-                        .font(.system(size: 11, design: .monospaced)).textSelection(.enabled).help(item.path)
+                    Text(path).lineLimit(1).truncationMode(.middle)
+                        .font(.system(size: 11, design: .monospaced)).textSelection(.enabled).help(path)
                 }
                 .padding(.vertical, 3)
             }

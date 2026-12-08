@@ -20,11 +20,36 @@ enum TransferBuffer: Int, CaseIterable, Identifiable {
     var bytes: Int { rawValue * 1024 * 1024 }
 }
 
+enum VerificationMode: String, CaseIterable, Identifiable {
+    case automatic, perFile, batched
+    var id: Self { self }
+    var title: String {
+        switch self {
+        case .automatic: return "自动"
+        case .perFile: return "逐文件"
+        case .batched: return "分批"
+        }
+    }
+
+    static let maximumBatchBytes: Int64 = 256 * 1024 * 1024
+    static let maximumBatchFiles = 64
+
+    func resolve(source: DiskProfile?, destination: DiskProfile?) -> Self {
+        guard self == .automatic else { return self }
+        guard let source, let destination,
+              !source.isVirtual, !destination.isVirtual,
+              source.solidState == false, destination.solidState == false,
+              !source.wholeDisks.isDisjoint(with: destination.wholeDisks) else { return .perFile }
+        return .batched
+    }
+}
+
 struct TransferSettings {
     var mode: TransferMode = .automatic
     var buffer: TransferBuffer = .medium
     var noCache = false
     var clone = true
+    var verification = VerificationMode.automatic
 }
 
 struct DiskProfile: Equatable {

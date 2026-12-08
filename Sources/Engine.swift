@@ -172,6 +172,16 @@ struct CopyProgress {
     let path: String
     let bytes: Int64
     let completed: Int
+    var verifiedBytes: Int64 = 0
+}
+
+private struct StagedCopy {
+    let entry: CopyEntry
+    let directory: URL
+    let payload: URL
+    let sourceStamp: FileStamp
+    let payloadStamp: FileStamp
+    let transferPhase: String
 }
 
 private final class NativeProgress {
@@ -228,6 +238,20 @@ struct CopyEngine {
         return child == parent || child.hasPrefix(parent == "/" ? "/" : parent + "/")
     }
 
+    private func ancestorPaths(of path: String) -> [String] {
+        var parents: [String] = []
+        var end = path.endIndex
+        while let slash = path[..<end].lastIndex(of: "/") {
+            if slash == path.startIndex {
+                if path != "/" { parents.append("/") }
+                break
+            }
+            parents.append(String(path[..<slash]))
+            end = slash
+        }
+        return parents
+    }
+
     private func timestampTolerance(_ url: URL) -> Double {
         var info = statfs()
         guard url.withUnsafeFileSystemRepresentation({ statfs($0!, &info) }) == 0 else { return 0.000_001 }
@@ -269,21 +293,34 @@ struct CopyEngine {
         func destinationKey(_ name: String) -> String {
             caseSensitive ? name : pathKey(name)
         }
-        let tolerance = max(timestampTolerance(destination), sources.map {
-            timestampTolerance($0.deletingLastPathComponent())
-        }.max() ?? 0)
+        let sourceParents = Set(sources.map { $0.deletingLastPathComponent() })
+        let tolerance = max(timestampTolerance(destination), sourceParents.map(timestampTolerance).max() ?? 0)
         var rootNames = Set<String>()
-        for (index, source) in sources.enumerated() {
-            let target = destination.appendingPathComponent(source.lastPathComponent, isDirectory: false)
-            guard source.path != "/", rootNames.insert(destinationKey(source.lastPathComponent)).inserted else {
+        var sourcePaths = Set<String>()
+        var sourceAncestors = Set<String>()
+        for source in sources {
+            try control.check()
+            let key = pathKey(source.path)
+            guard key != "/", rootNames.insert(destinationKey(source.lastPathComponent)).inserted else {
                 throw CopyIssue("请选择名称各异的源项目，且源项目不能是根目录。")
             }
-            for other in sources {
-                guard !contains(other, target), !contains(target, other) else {
-                    throw CopyIssue("源和目标不能相同或互相包含 · \(target.path)")
-                }
+            guard sourcePaths.insert(key).inserted else {
+                throw CopyIssue("源项目互相包含 · \(source.path)")
             }
-            if sources.enumerated().contains(where: { $0.offset != index && contains($0.element, source) }) {
+            sourceAncestors.formUnion(ancestorPaths(of: key))
+        }
+
+        let destinationPath = pathKey(destination.path)
+        let destinationInsideSource = sourcePaths.contains(destinationPath)
+            || ancestorPaths(of: destinationPath).contains(where: sourcePaths.contains)
+        for source in sources {
+            try control.check()
+            let target = destination.appendingPathComponent(source.lastPathComponent, isDirectory: false)
+            let targetPath = pathKey(target.path)
+            guard !destinationInsideSource, !sourcePaths.contains(targetPath), !sourceAncestors.contains(targetPath) else {
+                throw CopyIssue("源和目标不能相同或互相包含 · \(target.path)")
+            }
+            guard !sourceAncestors.contains(pathKey(source.path)) else {
                 throw CopyIssue("源项目互相包含 · \(source.path)")
             }
         }
@@ -445,24 +482,38 @@ struct CopyEngine {
         let cloneSupported = transfer.clone &&
             (try? plan.destination.resourceValues(forKeys: [.volumeSupportsFileCloningKey]).volumeSupportsFileCloning) == true
         var selectedModes: [dev_t: TransferMode] = [:]
-        var destinationProfile: DiskProfile?
-        var queriedDestination = false
+        var diskProfiles: [dev_t: DiskProfile?] = [:]
         var buffer: UnsafeMutableRawPointer?
         defer { if let buffer { free(buffer) } }
+
+        func profile(for url: URL, on device: dev_t) -> DiskProfile? {
+            if let cached = diskProfiles[device] { return cached }
+            let resolved = lookup.profile(for: url)
+            diskProfiles[device] = .some(resolved)
+            return resolved
+        }
+
+        func profiles(for entry: CopyEntry) -> (source: DiskProfile?, destination: DiskProfile?) {
+            let destination = profile(for: plan.destination, on: plan.destinationStamp.device)
+            return (profile(for: entry.source, on: entry.original.device), destination)
+        }
 
         func scheduledMode(for entry: CopyEntry) -> TransferMode {
             guard transfer.mode == .automatic else { return transfer.mode }
             let device = entry.original.device
             if let selected = selectedModes[device] { return selected }
-            if !queriedDestination {
-                destinationProfile = lookup.profile(for: plan.destination)
-                queriedDestination = true
-            }
-            let sameVolume = device == plan.destinationStamp.device
-            let sourceProfile = sameVolume ? destinationProfile : lookup.profile(for: entry.source)
-            let selected = DiskLookup.choose(source: sourceProfile, destination: destinationProfile, sameVolume: sameVolume)
+            let disks = profiles(for: entry)
+            let selected = DiskLookup.choose(source: disks.source, destination: disks.destination,
+                                             sameVolume: device == plan.destinationStamp.device)
             selectedModes[device] = selected
             return selected
+        }
+
+        func batchesVerification(for entry: CopyEntry) -> Bool {
+            guard plan.verify, entry.original.kind == .file else { return false }
+            if transfer.verification != .automatic { return transfer.verification == .batched }
+            let disks = profiles(for: entry)
+            return transfer.verification.resolve(source: disks.source, destination: disks.destination) == .batched
         }
 
         let moveToTrash = trash ?? { try fm.trashItem(at: $0, resultingItemURL: nil) }
@@ -473,6 +524,7 @@ struct CopyEngine {
         var written: [String: FileStamp] = [:]
         var bytes: Int64 = 0
         var completed = 0
+        var verifiedBytes: Int64 = 0
 
         func checkParents(_ url: URL, in known: [String: FileStamp]) throws {
             var parent = url.deletingLastPathComponent()
@@ -486,6 +538,93 @@ struct CopyEngine {
         }
 
         let willTrash = !plan.moveSources.isEmpty || !plan.removals.isEmpty
+        var pending: [StagedCopy] = []
+        var pendingBytes: Int64 = 0
+        defer { for copy in pending { try? fm.removeItem(at: copy.directory) } }
+
+        func announce(_ phase: String, for copy: StagedCopy) {
+            report(CopyProgress(phase: phase, path: copy.entry.target.path, bytes: bytes,
+                                completed: completed, verifiedBytes: verifiedBytes))
+        }
+
+        func recheckSource(_ copy: StagedCopy, expected: FileStamp, digest: SHA256.Digest?) throws {
+            try checkParents(copy.entry.source, in: sourceDirectories)
+            let current = try stamp(copy.entry.source)
+            if current == expected { return }
+            // APFS can change ctime without changing the file's content or permissions.
+            guard !willTrash, expected.kind == .file, current.sameFileVersion(as: expected) else {
+                throw CopyIssue("复制期间源项目发生变化 · \(copy.entry.source.path)")
+            }
+            let expectedDigest = try digest ?? hash(copy.payload)
+            guard try hash(copy.entry.source) == expectedDigest, try stamp(copy.entry.source) == current else {
+                throw CopyIssue("复制期间源项目发生变化 · \(copy.entry.source.path)")
+            }
+        }
+
+        func publish(_ copy: StagedCopy, sourceStamp: FileStamp, digest: SHA256.Digest?) throws {
+            let entry = copy.entry
+            try control.check()
+            try checkParents(entry.target, in: directories)
+            try recheckSource(copy, expected: sourceStamp, digest: digest)
+            guard try stamp(copy.payload) == copy.payloadStamp, try FileStamp.read(entry.target) == entry.existing else {
+                throw CopyIssue("复制期间临时文件或目标项目发生变化 · \(entry.target.path)")
+            }
+            try control.check()
+            let (renameResult, renameCode) = copy.payload.withUnsafeFileSystemRepresentation { from in
+                entry.target.withUnsafeFileSystemRepresentation { to in
+                    let result = entry.existing == nil
+                        ? renamex_np(from!, to!, UInt32(RENAME_EXCL))
+                        : rename(from!, to!)
+                    return (result, errno)
+                }
+            }
+            guard renameResult == 0 else { throw CopyIssue.posix("无法写入目标", entry.target, code: renameCode) }
+            if !plan.moveSources.isEmpty { written[entry.target.path] = try stamp(entry.target) }
+            completed += 1
+            try? fm.removeItem(at: copy.directory)
+        }
+
+        func finishPending(batched: Bool) throws {
+            guard !pending.isEmpty else { return }
+            if plan.verify, pending[0].sourceStamp.kind == .file {
+                let phase = batched ? "正在分批校验 SHA-256" : "正在校验 SHA-256"
+                // Read all source digests first, then read back the staged destinations.
+                let sourceChecks = try pending.map { copy -> (stamp: FileStamp, digest: SHA256.Digest) in
+                    announce(phase + " · 源文件", for: copy)
+                    try checkParents(copy.entry.source, in: sourceDirectories)
+                    let checked = try stamp(copy.entry.source)
+                    guard checked == copy.sourceStamp ||
+                        (!willTrash && checked.sameFileVersion(as: copy.sourceStamp)) else {
+                        throw CopyIssue("校验前源项目发生变化 · \(copy.entry.source.path)")
+                    }
+                    let digest = try hash(copy.entry.source)
+                    try recheckSource(copy, expected: checked, digest: digest)
+                    return (checked, digest)
+                }
+                for (copy, checked) in zip(pending, sourceChecks) {
+                    announce(phase + " · 目标文件", for: copy)
+                    try checkParents(copy.entry.target, in: directories)
+                    guard try stamp(copy.payload) == copy.payloadStamp,
+                          try hash(copy.payload) == checked.digest,
+                          try stamp(copy.payload) == copy.payloadStamp else {
+                        throw CopyIssue("SHA-256 校验失败 · \(copy.entry.target.path)")
+                    }
+                }
+                for (copy, checked) in zip(pending, sourceChecks) {
+                    try publish(copy, sourceStamp: checked.stamp, digest: checked.digest)
+                    verifiedBytes += copy.sourceStamp.size
+                    announce(phase, for: copy)
+                }
+            } else {
+                for copy in pending {
+                    try publish(copy, sourceStamp: copy.sourceStamp, digest: nil)
+                    announce(copy.transferPhase, for: copy)
+                }
+            }
+            pending.removeAll(keepingCapacity: true)
+            pendingBytes = 0
+        }
+
         for entry in plan.entries {
             try control.check()
             try checkParents(entry.source, in: sourceDirectories)
@@ -515,15 +654,23 @@ struct CopyEngine {
             }
             guard current == entry.existing else { throw CopyIssue("目标项目发生变化 · \(entry.target.path)") }
             guard entry.action != .skip else { continue }
+            let batched = batchesVerification(for: entry)
+            let size = entry.original.kind == .file ? entry.original.size : 0
+            if let previous = pending.last,
+               !batched || previous.sourceStamp.device != entry.original.device
+                   || size > VerificationMode.maximumBatchBytes - pendingBytes {
+                try finishPending(batched: true)
+            }
             let stagingDir = entry.target.deletingLastPathComponent()
                 .appendingPathComponent(".swiftcopy-\(UUID().uuidString)", isDirectory: true)
             try fm.createDirectory(at: stagingDir, withIntermediateDirectories: false,
                                    attributes: [.posixPermissions: 0o700])
-            defer { try? fm.removeItem(at: stagingDir) }
+            var enqueued = false
+            defer { if !enqueued { try? fm.removeItem(at: stagingDir) } }
             let staged = stagingDir.appendingPathComponent("payload", isDirectory: false)
             let base = bytes
             let done = completed
-            let size = entry.original.kind == .file ? entry.original.size : 0
+            let verified = verifiedBytes
             let path = entry.target.path
             var transferPhase = "正在复制"
             if entry.original.kind == .link {
@@ -541,7 +688,8 @@ struct CopyEngine {
                     let phase = transferPhase
                     let update: (Int64) -> Void = { amount in
                         report(CopyProgress(phase: phase, path: path,
-                                            bytes: base + min(amount, size), completed: done))
+                                            bytes: base + min(amount, size), completed: done,
+                                            verifiedBytes: verified))
                     }
                     update(0)
                     if selected == .native {
@@ -553,42 +701,22 @@ struct CopyEngine {
                             .copy(entry, original: sourceAtStart, to: staged, bytes: update)
                     }
                 }
-                if plan.verify {
-                    report(CopyProgress(phase: "正在校验 SHA-256", path: path, bytes: base + size, completed: done))
-                    guard try hash(entry.source) == hash(staged) else {
-                        throw CopyIssue("SHA-256 校验失败 · \(path)")
-                    }
-                }
             }
-            try control.check()
-            try checkParents(entry.target, in: directories)
-            try checkParents(entry.source, in: sourceDirectories)
-            let sourceAtEnd = try stamp(entry.source)
-            if sourceAtEnd != sourceAtStart {
-                let safeToRecheck = !willTrash && sourceAtStart.kind == .file
-                    && sourceAtEnd.sameFileVersion(as: sourceAtStart)
-                guard safeToRecheck, try hash(entry.source) == hash(staged),
-                      try stamp(entry.source) == sourceAtEnd else {
-                    throw CopyIssue("复制期间源项目发生变化 · \(path)")
-                }
-            }
-            guard try FileStamp.read(entry.target) == entry.existing else {
-                throw CopyIssue("复制期间源或目标项目发生变化 · \(path)")
-            }
-            let (renameResult, renameCode) = staged.withUnsafeFileSystemRepresentation { from in
-                entry.target.withUnsafeFileSystemRepresentation { to in
-                    let result = entry.existing == nil
-                        ? renamex_np(from!, to!, UInt32(RENAME_EXCL))
-                        : rename(from!, to!)
-                    return (result, errno)
-                }
-            }
-            guard renameResult == 0 else { throw CopyIssue.posix("无法写入目标", entry.target, code: renameCode) }
-            if !plan.moveSources.isEmpty { written[path] = try stamp(entry.target) }
             bytes += size
-            completed += 1
-            report(CopyProgress(phase: transferPhase, path: path, bytes: bytes, completed: completed))
+            let copy = StagedCopy(entry: entry, directory: stagingDir, payload: staged,
+                                  sourceStamp: sourceAtStart, payloadStamp: try stamp(staged),
+                                  transferPhase: transferPhase)
+            pending.append(copy)
+            pendingBytes += size
+            enqueued = true
+            if !batched || pending.count >= VerificationMode.maximumBatchFiles ||
+                pendingBytes >= VerificationMode.maximumBatchBytes {
+                try finishPending(batched: batched)
+            } else {
+                announce(transferPhase, for: copy)
+            }
         }
+        try finishPending(batched: true)
 
         for entry in createdDirectories.reversed() {
             try control.check()
@@ -616,7 +744,8 @@ struct CopyEngine {
             guard try tree(removal.url) == removal.snapshot else {
                 throw CopyIssue("多余项自扫描后发生变化 · \(removal.url.path)")
             }
-            report(CopyProgress(phase: "正在移到废纸篓", path: removal.url.path, bytes: bytes, completed: completed))
+            report(CopyProgress(phase: "正在移到废纸篓", path: removal.url.path, bytes: bytes,
+                                completed: completed, verifiedBytes: verifiedBytes))
             try moveToTrash(removal.url)
         }
 
@@ -644,7 +773,8 @@ struct CopyEngine {
                 guard try tree(source) == snapshots[source.path] else {
                     throw CopyIssue("源项目发生变化，已停止移动 · \(source.path)")
                 }
-                report(CopyProgress(phase: "正在移到废纸篓", path: source.path, bytes: bytes, completed: completed))
+                report(CopyProgress(phase: "正在移到废纸篓", path: source.path, bytes: bytes,
+                                    completed: completed, verifiedBytes: verifiedBytes))
                 try moveToTrash(source)
             }
         }
